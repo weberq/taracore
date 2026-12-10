@@ -153,6 +153,20 @@ android {
     sourceSets { getByName("main") { kotlin.srcDir("src/main/kotlin") } }
 
     packaging {
+        jniLibs {
+            // The arm64 CPU backend ships as seven dlopen-able variants
+            // (libggml-cpu-android_armv8.0_1.so ... armv9.2_2) and ggml picks the
+            // best one at runtime by *enumerating a directory* and scoring each
+            // candidate (ggml_backend_load_best in ggml-backend-reg.cpp).
+            //
+            // With extractNativeLibs=false the .so files stay sealed inside
+            // base.apk: dlopen by soname still works, but there is no directory
+            // to iterate, so the scan finds nothing, no CPU backend registers and
+            // every model load fails. Extracting them costs ~11 MB of disk -
+            // nothing beside a 1.3 GB model - and is the price of runtime
+            // dispatch. See D34 in docs/DECISIONS.md.
+            useLegacyPackaging = true
+        }
         resources {
             excludes += setOf(
                 "META-INF/INDEX.LIST",

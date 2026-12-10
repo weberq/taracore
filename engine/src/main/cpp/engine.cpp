@@ -3,6 +3,7 @@
 #include "engine.h"
 
 #include <android/log.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <chrono>
@@ -26,6 +27,36 @@ int64_t nowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
+
+#ifdef GGML_BACKEND_DL
+/**
+ * Directory holding this process's native libraries, or empty if it cannot be
+ * determined.
+ *
+ * ggml finds its dlopen-able backend modules by iterating a directory, and the
+ * places it looks by default are all wrong on Android: GGML_BACKEND_DIR is a
+ * desktop install prefix, the "executable path" is the zygote
+ * (/system/bin/app_process64) and the working directory is "/". None of them is
+ * the app's lib/arm64 directory, so the scan finds nothing.
+ *
+ * Rather than plumb a Context and ApplicationInfo.nativeLibraryDir down through
+ * JNI, ask the dynamic linker where *this* library came from: the ggml modules
+ * are installed alongside it by definition, including under split APKs and
+ * whatever hashed path the installer picked this time.
+ */
+std::string nativeLibDir() {
+    Dl_info info{};
+    // Any address inside this .so will do; this function's own is the honest one.
+    if (dladdr(reinterpret_cast<const void *>(&nativeLibDir), &info) == 0 ||
+        info.dli_fname == nullptr) {
+        return {};
+    }
+    const std::string path = info.dli_fname;
+    const auto slash = path.rfind('/');
+    if (slash == std::string::npos) return {};
+    return path.substr(0, slash);
+}
+#endif
 
 /** Route ggml/llama's internal logging into logcat under our tag. */
 void ggmlLogBridge(ggml_log_level level, const char *text, void * /*user_data*/) {
@@ -111,8 +142,35 @@ void global_init() {
     std::call_once(g_initOnce, [] {
         ggml_log_set(ggmlLogBridge, nullptr);
         llama_log_set(ggmlLogBridge, nullptr);
+
+#ifdef GGML_BACKEND_DL
+        // The CPU kernels live in separate modules, one per ARM feature level,
+        // and this is what dlopen()s them and keeps the one this chip can
+        // actually execute. Without it ggml has no CPU backend at all.
+        //
+        // It is the whole reason an ARMv8.0 phone no longer dies with SIGILL
+        // the moment it reaches a quantised matmul: the dotprod and fp16
+        // kernels are still built, but they are only loaded where getauxval
+        // says the hardware has those instructions.
+        const std::string libDir = nativeLibDir();
+        if (libDir.empty()) {
+            LOGW("could not locate our own native library directory; "
+                 "falling back to ggml's default search paths");
+            ggml_backend_load_all();
+        } else {
+            LOGI("loading ggml backend modules from %s", libDir.c_str());
+            ggml_backend_load_all_from_path(libDir.c_str());
+        }
+#endif
+
         llama_backend_init();
+
         LOGI("llama.cpp backend initialised, version=%s", llama_version());
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            // Logged because the chosen variant is otherwise invisible, and it
+            // is the first thing worth knowing when a device misbehaves.
+            LOGI("ggml backend %zu: %s", i, ggml_backend_reg_name(ggml_backend_reg_get(i)));
+        }
     });
 }
 

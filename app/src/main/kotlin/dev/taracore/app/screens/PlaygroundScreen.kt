@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -37,6 +38,7 @@ import dev.taracore.api.ServiceStatus
 import dev.taracore.app.ChatTurn
 import dev.taracore.app.MainViewModel
 import dev.taracore.app.ui.formatTokensPerSecond
+import dev.taracore.service.chat.ReasoningSplit
 
 /**
  * A chat that dogfoods the public path: it goes through `:client-sdk` and the AIDL
@@ -208,8 +210,27 @@ private fun TurnBubble(turn: ChatTurn) {
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                // Reasoning models (Qwen3.5, the recommended one) wrap their private
+                // thinking in <think>...</think>. Shown verbatim that puts a literal
+                // tag at the top of every reply, so split it out: the answer reads
+                // normally, and the reasoning stays visible but subdued rather than
+                // being silently thrown away, which is the point of a Playground.
+                val parts = remember(turn.text) { ReasoningSplit.of(turn.text) }
+                if (parts.reasoning.isNotBlank()) {
+                    Text(
+                        text = parts.reasoning,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontStyle = FontStyle.Italic,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
                 Text(
-                    text = turn.text.ifBlank { if (turn.streaming) "…" else "(no reply)" },
+                    text = parts.answer.ifBlank {
+                        if (parts.thinking) "thinking…"
+                        else if (turn.streaming) "…"
+                        else "(no reply)"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(top = 4.dp),
                 )

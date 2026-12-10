@@ -7,16 +7,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -41,6 +47,38 @@ fun ModelsScreen(viewModel: MainViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()
 
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var submitted by rememberSaveable { mutableStateOf(false) }
+    val addError by viewModel.addModelError.collectAsStateWithLifecycle()
+    val adding by viewModel.addingModel.collectAsStateWithLifecycle()
+
+    if (showAddDialog) {
+        AddModelDialog(
+            busy = adding,
+            error = addError,
+            onDismiss = {
+                showAddDialog = false
+                submitted = false
+                viewModel.clearAddModelError()
+            },
+            onAdd = { url, name ->
+                submitted = true
+                viewModel.addModel(url, name)
+            },
+        )
+    }
+
+    // Close once an add has actually gone through. Gated on `submitted` so opening
+    // the dialog -- which also starts with no error and nothing in flight -- does
+    // not immediately satisfy the condition and shut it again. An error keeps it
+    // open so the link can be corrected rather than retyped.
+    LaunchedEffect(submitted, adding, addError) {
+        if (submitted && !adding && addError == null) {
+            showAddDialog = false
+            submitted = false
+        }
+    }
+
     val grouped = models.sortedWith(
         // Downloaded first, then the recommended one, then by family and size: what
         // you can use now is what you want to see first, and the model we would pick
@@ -56,14 +94,21 @@ fun ModelsScreen(viewModel: MainViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Column {
-                Text("Models", style = MaterialTheme.typography.headlineMedium)
-                Text(
-                    "${formatBytes(device.availableRamBytes)} memory free · " +
-                        "${formatBytes(device.freeStorageBytes)} storage free",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Models", style = MaterialTheme.typography.headlineMedium)
+                    Text(
+                        "${formatBytes(device.availableRamBytes)} memory free · " +
+                            "${formatBytes(device.freeStorageBytes)} storage free",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                OutlinedButton(onClick = { showAddDialog = true }) { Text("Add your own") }
             }
         }
 
@@ -179,6 +224,18 @@ private fun ModelCard(
                 modifier = Modifier.padding(top = 6.dp),
             )
 
+            // Only for models with somewhere to download from. A side-loaded file
+            // already on disk has no digest either, but the user put it there
+            // themselves, so there is nothing to warn them about.
+            if (model.sha256.isBlank() && model.url.isNotBlank()) {
+                Text(
+                    "No checksum available from this source, so the download cannot be verified",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+
             if (inFlight != null) {
                 Column(modifier = Modifier.padding(top = 10.dp)) {
                     LinearProgressIndicator(
@@ -228,9 +285,91 @@ private fun ModelCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
-                    else -> Button(onClick = onDownload) { Text("Download") }
+                    else -> {
+                        Button(onClick = onDownload) { Text("Download") }
+                        // A catalogue entry that is not downloaded is just an offer
+                        // and there is nothing to remove. One the user added is a row
+                        // they created, so they need a way to take it back -- not
+                        // least when they pasted the wrong link.
+                        if (model.userSupplied) {
+                            TextButton(onClick = onDelete) { Text("Remove") }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/**
+ * Add a model by pasting a link to it.
+ *
+ * Deliberately one field plus an optional name. The things a model needs -- its
+ * size, and its checksum where there is one -- are read from the server, because
+ * the user does not know them and should not have to.
+ */
+@Composable
+private fun AddModelDialog(
+    busy: Boolean,
+    error: String?,
+    onDismiss: () -> Unit,
+    onAdd: (url: String, name: String?) -> Unit,
+) {
+    var url by rememberSaveable { mutableStateOf("") }
+    var name by rememberSaveable { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("Add your own model") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "Paste a link to a .gguf file. On Hugging Face, open the model's " +
+                        "Files tab, pick the .gguf you want and copy the address.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("Link to the .gguf file") },
+                    singleLine = true,
+                    enabled = !busy,
+                    isError = error != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name (optional)") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (error != null) {
+                    Text(
+                        error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (busy) {
+                    Text(
+                        "Checking the link…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onAdd(url, name.ifBlank { null }) },
+                enabled = !busy && url.isNotBlank(),
+            ) { Text("Add") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") }
+        },
+    )
 }

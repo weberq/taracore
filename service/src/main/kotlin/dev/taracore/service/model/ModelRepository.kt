@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 
 /**
  * The registry: what models exist, which are on disk, and whether one will fit.
@@ -67,7 +68,26 @@ class ModelRepository(private val context: Context) {
     suspend fun sync() = withContext(Dispatchers.IO) {
         val catalog = CatalogLoader.load(context)
         if (catalog.isNotEmpty()) {
-            dao.insertIfAbsent(catalog.map { it.toEntity() })
+            val existing = dao.all().associateBy { it.id }
+            for (entry in catalog) {
+                val fresh = entry.toEntity()
+                val row = existing[entry.id]
+                when {
+                    row == null -> dao.upsert(fresh)
+
+                    // The user owns this row, not the catalogue. Never touch it.
+                    row.userSupplied -> Unit
+
+                    // Insert-if-absent was not enough. A catalogue row seeded by an
+                    // older version keeps whatever it was seeded with, for good, so
+                    // an entry that ships a digest it previously lacked -- or a
+                    // corrected size, description, or `recommended` -- would reach
+                    // new installs only. Everything the catalogue owns is refreshed
+                    // here; where the file actually is, and when it arrived, is ours
+                    // and is carried across.
+                    else -> dao.upsert(fresh.copy(path = row.path, downloadedAt = row.downloadedAt))
+                }
+            }
         }
 
         val dir = modelsDir
@@ -116,6 +136,100 @@ class ModelRepository(private val context: Context) {
                 )
             )
         }
+    }
+
+    // ------------------------------------------------------- user-added models
+
+    /**
+     * Register a model the user pasted a link to, ready to download.
+     *
+     * The metadata comes from a HEAD request rather than from the user: they should
+     * not have to know their model's size, and they cannot know its digest.
+     *
+     * Hugging Face returns `x-linked-etag`, which for a file in LFS is that file's
+     * SHA-256, so a model added from a Hugging Face link gets pinned and verified on
+     * download exactly like a catalogue entry. Anywhere else there is nothing to pin
+     * and [ModelEntity.sha256] stays empty, which the Models screen says plainly --
+     * the alternative, inventing a digest from the bytes we just downloaded, would
+     * verify nothing while looking like it verified something.
+     */
+    suspend fun addUserModel(rawUrl: String, name: String? = null): AddModelResult =
+        withContext(Dispatchers.IO) {
+            val parsed = ModelSourceParser.parse(rawUrl)
+            if (parsed is ParsedModel.Rejected) return@withContext AddModelResult.Rejected(parsed.reason)
+            val source = (parsed as ParsedModel.Ok).source
+
+            dao.all().firstOrNull { it.url.equals(source.downloadUrl, ignoreCase = true) }?.let {
+                return@withContext AddModelResult.AlreadyPresent(it.id, it.displayName)
+            }
+
+            val meta = runCatching { probe(source.downloadUrl) }
+                .getOrElse { return@withContext AddModelResult.Rejected(
+                    "Could not reach that link: ${it.message ?: "no answer from the server"}"
+                ) }
+
+            if (meta == null) {
+                return@withContext AddModelResult.Rejected(
+                    "The server would not say what is at that link. Check the address is a direct link to a .gguf file."
+                )
+            }
+
+            val id = ModelSourceParser.uniqueId(source.id, dao.all().map { it.id }.toSet())
+            val ctx = 4096
+            val entity = ModelEntity(
+                id = id,
+                displayName = name?.trim()?.ifBlank { null } ?: source.suggestedName,
+                family = source.huggingFaceRepo?.substringBefore('/') ?: "Added by you",
+                quant = guessQuant(source.fileName),
+                url = source.downloadUrl,
+                sizeBytes = meta.sizeBytes,
+                sha256 = meta.sha256.orEmpty(),
+                ctxDefault = ctx,
+                // Same shape as the catalogue's estimate: the weights are mmap'd, so
+                // what has to be resident is the KV cache, buffers and tokenizer.
+                estRamBytes = (meta.sizeBytes * 1.06).toLong() + 400L * 1000 * 1000,
+                license = "Set by whoever published it",
+                description = source.huggingFaceRepo
+                    ?.let { "Added by you, from $it." }
+                    ?: "Added by you.",
+                userSupplied = true,
+            )
+            dao.upsert(entity)
+            Log.i(TAG, "added user model $id (${meta.sizeBytes} bytes, " +
+                "digest ${if (meta.sha256 != null) "pinned" else "unavailable"})")
+            AddModelResult.Added(id, entity.displayName, verified = meta.sha256 != null)
+        }
+
+    /** Size and, where the host offers one, the digest for a download URL. */
+    private data class RemoteFile(val sizeBytes: Long, val sha256: String?)
+
+    private fun probe(url: String): RemoteFile? {
+        val request = Request.Builder().url(url).head().build()
+        probeClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val size = response.header("x-linked-size")?.toLongOrNull()
+                ?: response.header("content-length")?.toLongOrNull()
+                ?: 0L
+
+            // Only x-linked-etag. The plain etag on the redirected CDN response is a
+            // Xet content hash, not a SHA-256, and pinning it would fail every
+            // download with a checksum mismatch the user cannot do anything about.
+            val digest = response.header("x-linked-etag")
+                ?.trim('"', 'W', '/', ' ')
+                ?.lowercase()
+                ?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+
+            return RemoteFile(size, digest)
+        }
+    }
+
+    /** Follows redirects, so the probe lands on whichever CDN actually has the file. */
+    private val probeClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
     }
 
     suspend fun byId(id: String): ModelEntity? = withContext(Dispatchers.IO) { dao.byId(id) }

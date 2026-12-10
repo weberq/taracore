@@ -226,5 +226,7 @@ the app under Settings, About, Open source licences.
 
 Tara Core ships **no model weights**. Models are downloaded at the user's request and
 carry their own licences — Apache-2.0, MIT, the Gemma Terms of Use, the Llama 3.2
-Community License — recorded per entry in the catalog and shown in the UI. Those
-agreements are between the user and the model's publisher.
+Community License, the LFM Open License — recorded per entry in the catalog and shown
+in the UI. Those agreements are between the user and the model's publisher. The same
+goes for a model you add yourself: Tara Core fetches what you point it at and cannot
+know what terms came with it.

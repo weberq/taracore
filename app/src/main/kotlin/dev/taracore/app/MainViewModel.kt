@@ -15,6 +15,7 @@ import dev.taracore.service.BootReceiver
 import dev.taracore.service.SettingsSnapshot
 import dev.taracore.service.TaraCoreService
 import dev.taracore.service.TaraSettings
+import dev.taracore.service.model.AddModelResult
 import dev.taracore.service.model.DownloadProgress
 import dev.taracore.service.model.DownloadRegistry
 import dev.taracore.service.model.ModelEntity
@@ -260,7 +261,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------------------------------------------------------- models
 
     fun download(modelId: String) {
-        val entity = models.value.firstOrNull { it.id == modelId } ?: return
+        val entity = models.value.firstOrNull { it.id == modelId }
+        if (entity == null) {
+            // The list is a Room flow, so a row written a moment ago -- which is
+            // exactly the case when a model has just been added by hand -- may not
+            // have reached it yet. Falling back to a read means "Add" is never a
+            // button that silently does nothing.
+            viewModelScope.launch {
+                repository.byId(modelId)?.let { startDownload(it) }
+                    ?: Log.w(TAG, "asked to download unknown model $modelId")
+            }
+            return
+        }
+        startDownload(entity)
+    }
+
+    private fun startDownload(entity: ModelEntity) {
+        val modelId = entity.id
         if (!repository.hasSpaceFor(entity.sizeBytes)) {
             _message.value = "Not enough free space for ${entity.displayName}"
             return
@@ -276,6 +293,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelDownload(modelId: String) = DownloadRegistry.cancel(getApplication(), modelId)
+
+    /**
+     * Add a model the user pasted a link to, and start fetching it.
+     *
+     * The download starts by itself. Someone who has just pasted a link and pressed
+     * Add has said what they want clearly enough; making them find the new card and
+     * press Download as well would be ceremony.
+     */
+    fun addModel(url: String, name: String?) {
+        viewModelScope.launch {
+            _addingModel.value = true
+            when (val result = repository.addUserModel(url, name)) {
+                is AddModelResult.Added -> {
+                    _addModelError.value = null
+                    _message.value = if (result.verified) {
+                        "Added ${result.displayName}. Downloading now."
+                    } else {
+                        // Said once, here, and again on the card: this file will be
+                        // mapped into the engine and nothing will have checked it.
+                        "Added ${result.displayName}. Downloading now — this source " +
+                            "offers no checksum, so it cannot be verified."
+                    }
+                    download(result.id)
+                }
+                is AddModelResult.AlreadyPresent -> {
+                    _addModelError.value = null
+                    _message.value = "You already have that one: ${result.displayName}"
+                }
+                is AddModelResult.Rejected -> _addModelError.value = result.reason
+            }
+            _addingModel.value = false
+        }
+    }
+
+    private val _addingModel = MutableStateFlow(false)
+
+    /** True while the link is being checked, so the dialog can show it is working. */
+    val addingModel: StateFlow<Boolean> = _addingModel.asStateFlow()
+
+    private val _addModelError = MutableStateFlow<String?>(null)
+
+    /** Non-null keeps the add dialog open with the reason against the field. */
+    val addModelError: StateFlow<String?> = _addModelError.asStateFlow()
+
+    fun clearAddModelError() { _addModelError.value = null }
 
     fun deleteModel(modelId: String) {
         viewModelScope.launch {

@@ -74,9 +74,6 @@ interface ModelDao {
     @Query("SELECT * FROM models WHERE id = :id LIMIT 1")
     suspend fun byId(id: String): ModelEntity?
 
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertIfAbsent(models: List<ModelEntity>)
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(model: ModelEntity)
 

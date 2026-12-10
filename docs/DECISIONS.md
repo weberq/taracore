@@ -108,30 +108,41 @@ is always visible.
 
 ---
 
-## D13 — `catalog.json` ships with empty `sha256` fields
+## D13 — every `catalog.json` entry pins a real `sha256`
 
-`grep -rn "TODO\|FIXME\|XXX" --exclude-dir=third_party` over `.kt`, `.cpp`, `.h`,
-`.kts`, `.xml` and `.sh` returns nothing: there are **no `TODO` markers in the tree**.
-There is, however, one piece of deliberately unfinished *data*, recorded here so it is
-not mistaken for an oversight.
+This entry used to record the opposite: sixteen of nineteen catalogue models shipped
+`"sha256": ""`, because only three had been downloaded and hashed by hand. Hashing the
+rest by hand meant fetching about 60 GB, so it did not happen.
 
-Sixteen of the nineteen catalog entries carry `"sha256": ""`. Three have real
-digests — `smollm2-135m-instruct-q4km`, `qwen2.5-0.5b-instruct-q4km` and
-`qwen2.5-1.5b-instruct-q4km` — because those were actually downloaded, hashed and run
-on a device during development. Their `size_bytes` are exact for the same reason. The digests are not invented, because a
-fabricated digest is strictly worse than no digest: it would fail verification on a
-correct download and send users hunting a corruption that never happened.
-`ModelDownloadWorker` treats an empty digest as "cannot verify", downloads anyway, and
-logs a warning that an unverified multi-gigabyte binary is about to be mapped into
-memory.
+It is now done, and without downloading anything. For a file stored in Hugging Face's
+LFS the API reports `lfs.oid`, and for LFS that field *is* the file's SHA-256. The same
+value comes back on a plain `HEAD` as `x-linked-etag`. Both were checked against the
+three digests that had been computed the slow way, on the actual bytes, and agreed
+exactly — so the shortcut is the same number, not a near-enough substitute.
 
-**To close this:** download each catalogued file once, record the real digest, paste it
-in. After that the worker verifies as it streams, at no extra cost, and a mismatch
-deletes the partial file. Until then the protection is HTTPS to Hugging Face and
-nothing more.
+`scripts/refresh_catalog.py` is that process, kept runnable:
 
-`size_bytes` is likewise approximate. It only gates the free-space check; the worker
-trusts the server's `Content-Length` for progress and for what it actually writes.
+    scripts/refresh_catalog.py --check     # verify against upstream, non-zero on drift
+    scripts/refresh_catalog.py             # re-pin size_bytes and sha256 in place
+
+`--check` is the mode worth wiring into CI. A digest that moves there is not noise to
+re-pin: it means a released GGUF was replaced in place upstream, which is precisely
+the event a pinned digest exists to catch.
+
+One trap, encoded in `ModelRepository.probe`: on a Hugging Face download the `ETag` of
+the *redirected CDN response* is a Xet content hash, not a SHA-256. Pinning that would
+fail every download with a checksum mismatch no user could act on. Only
+`x-linked-etag` is the digest, and only a 64-hex value is accepted as one.
+
+Unverified downloads are still possible — a model the user adds from a host that
+offers no digest has nothing to pin. `ModelDownloadWorker` still treats an empty digest
+as "cannot verify", and the Models screen now says so on the card rather than leaving
+it to a log line nobody reads. What has gone is the case where *we* shipped the
+unverified entry.
+
+`size_bytes` is no longer approximate for catalogue entries: it is the exact size from
+the same LFS record. It still only gates the free-space check — the worker trusts the
+server's `Content-Length` for progress and for what it actually writes.
 
 ## D14 — unit tests set `isReturnDefaultValues = true`
 
@@ -532,8 +543,139 @@ nor the fix.
 
 ---
 
+## D34 — the arm64 CPU backend is chosen by the phone, not by the build
+
+`engine/src/main/cpp/CMakeLists.txt` used to hard-code
+
+    set(TARACORE_ARM_ARCH "armv8.2-a+dotprod+fp16")
+
+on the stated premise that "every Android arm64 SoC since ~2018 implements v8.2
+dotprod + fp16". That premise is false, and the counter-example is an ordinary
+phone: the Vivo V2031 (Snapdragon 460 / SM4250) is ARMv8.0. Its `/proc/cpuinfo`
+lists `fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid` and neither `asimddp`
+nor `asimdhp`.
+
+On that phone the model loaded fine -- GGUF load is mmap plus metadata, no
+arithmetic -- and the `:engine` process died with `SIGILL` / `ILL_ILLOPC` the
+instant generation reached a quantised matmul. Because `:engine` is a separate
+process the UI survived, so the whole failure surfaced as an empty reply and
+"no model chosen yet". An 8 GB phone looked like it could not handle a 1.5B
+model.
+
+The old guard could never have caught this:
+
+    check_cxx_compiler_flag("" TARACORE_HAS_ARMV82)
+
+asks the *compiler* whether it accepts `-march`, which it always does when
+cross-compiling. It says nothing about the CPU the APK will land on.
+
+The fix is ggml's own runtime dispatch. On arm64 we now set
+`GGML_CPU_ALL_VARIANTS` and `GGML_BACKEND_DL`, which build the CPU kernels seven
+times (`libggml-cpu-android_armv8.0_1.so` ... `armv9.2_2`) and pick between them
+at startup by scoring each against `getauxval(AT_HWCAP)`. Fast chips keep
+dotprod, fp16 and i8mm; the Snapdragon 460 gets the baseline build and runs.
+`BUILD_SHARED_LIBS` has to follow, because dlopen-able modules cannot come from
+a static link. x86_64 keeps the single static library -- there is no variant set
+for it and the emulator is not a shipping target.
+
+Three Android-specific traps come with that, and all of them are silent:
+
+1. **ggml looks in the wrong directories.** `ggml_backend_load_best` enumerates
+   `GGML_BACKEND_DIR` (a desktop install prefix), the executable's directory and
+   the working directory. On Android the executable is the zygote,
+   `/system/bin/app_process64`, and the working directory is `/`. None of them
+   is the app's `lib/arm64`. `engine.cpp` therefore calls
+   `ggml_backend_load_all_from_path()` with a directory obtained by asking the
+   dynamic linker, via `dladdr`, where `libtaracore_jni.so` itself was loaded
+   from: the backend modules sit beside it by construction, under whatever
+   hashed path the installer chose. That avoids plumbing a `Context` and an
+   `ApplicationInfo.nativeLibraryDir` through JNI for a value the process
+   already knows.
+
+2. **The modules have to be real files.** With the default
+   `extractNativeLibs=false` the `.so` files stay sealed inside `base.apk`.
+   `dlopen` by soname still works, which is why `System.loadLibrary` was fine,
+   but there is no directory to iterate, so the scan finds nothing, no CPU
+   backend registers, and every load fails. `:app` therefore sets
+   `packaging.jniLibs.useLegacyPackaging = true`. It costs about 11 MB of disk
+   for a second copy of the libraries -- nothing beside a 1.3 GB model -- and it
+   is the unavoidable price of directory-based dispatch.
+
+3. **The variants shipped 4 KB aligned.** `:engine` applied the 16 KB page flag
+   through a hand-written list of target names:
+
+       foreach(tgt llama ggml ggml-base ggml-cpu)
+
+   There is no target called `ggml-cpu` once `GGML_CPU_ALL_VARIANTS` is on, only
+   `ggml-cpu-android_armv8.0_1` and its six siblings, so every `if(TARGET ...)`
+   quietly missed and all seven modules were linked with 4 KB LOAD segments.
+   `readelf -l` put them at `0x1000` while every other library in the APK was at
+   `0x4000`, and a Pixel 9a -- a 16 KB page device -- refused them with
+   "LOAD segment not aligned". The list was correct when it was written; it could
+   not track targets that did not exist yet. It is now a recursive sweep over
+   `BUILDSYSTEM_TARGETS`, plus `CMAKE_SHARED_LINKER_FLAGS` and
+   `CMAKE_MODULE_LINKER_FLAGS` set before `add_subdirectory` so that anything
+   llama.cpp defines inherits the flag at the moment it is created. Note again
+   the MODULE half: a `CMAKE_SHARED_LINKER_FLAGS`-only fix would have missed all
+   seven.
+
+Verified on two phones from one APK, which is the whole point:
+
+| | Vivo V2031 (SM4250) | Pixel 9a (Tensor G4) |
+|---|---|---|
+| ISA | ARMv8.0, no dotprod/fp16 | ARMv9, SVE2, i8mm, **no SME** |
+| variant loaded | `android_armv8.0_1` | `android_armv9.0_1` |
+| Qwen2.5 1.5B Q4_K_M | 3.7 tok/s | 8.5 tok/s |
+
+The Pixel is the sharper test. It rejects `armv9.2_1` and `armv9.2_2` because
+both require SME, which Tensor G4 does not implement, and settles on the highest
+variant it can actually execute. That is feature-driven selection, not "pick the
+newest", and it is the behaviour the old hard-coded `-march` could never have
+produced. On the Vivo, `/proc/<engine pid>/maps` shows `armv8.0_1` mapped and no
+other variant, RSS rises from 160 MB to 1.26 GB on load, and generation runs
+without the process dying -- slow, but slow and *correct* on a chip that
+previously crashed.
+
+The general rule this encodes: **never infer a CPU feature from a build-time
+constant when the hardware can be asked at runtime.** The comment claiming all
+modern phones have v8.2 was written in good faith and was wrong, and nothing in
+the build could have contradicted it.
+
+---
+
+## D35 — reasoning output is separated, not deleted and not left raw
+
+Qwen3.5 is the recommended model and it is a reasoning model: every reply opens
+with a `<think>...</think>` block, usually empty for a short prompt. Rendered as
+it arrives, that puts a literal `<think></think>` at the top of the first reply
+a new user ever sees.
+
+`ReasoningSplit` (in `:service`, so it is testable without an emulator) splits a
+reply into reasoning and answer, and the Playground renders the reasoning in a
+smaller, dimmer style above the answer. Deleting it outright was the simpler
+option and was rejected: the Playground exists so that someone can judge a
+model, and how it reasons is part of what they are judging.
+
+Two details are easy to get wrong:
+
+- **Streaming.** The opening tag arrives seconds before the closing one, so
+  "replace every complete `<think>...</think>` pair" still shows a bare `<think>`
+  for the whole of the model's thinking time. The split tracks the unclosed case
+  explicitly and shows "thinking..." until the block closes.
+- **Only a block at the start counts.** A model answering a question *about*
+  reasoning tags will write `<think>` mid-sentence. That is the model talking,
+  not thinking, and its answer is passed through untouched.
+
+This is display behaviour only. Callers of the HTTP API and the client SDK still
+receive the model's raw output, tags included, because that is the model's
+output and trimming it on the way out would hide information an integrator may
+want. An app that wants the same treatment can call `ReasoningSplit` itself.
+
+---
+
 ## Open `TODO`s
 
 None. `grep -rn "TODO\|FIXME\|XXX" --exclude-dir=third_party` over the source tree
-returns no matches. The one knowingly incomplete item in the repository is the
-catalog's missing SHA-256 digests, recorded as D13 above.
+returns no matches. The catalogue's missing SHA-256 digests, which this section
+used to name as the one knowingly incomplete item, are now all pinned and
+verifiable with `scripts/refresh_catalog.py --check`; see D13.
